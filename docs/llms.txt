@@ -78,7 +78,348 @@ Mountable via `oxide_cms::api_router()`:
 - `GET /api/health`: Healthcheck status and DB connection.
 - `POST /api/auth/login`: Admin login returning JWT token.
 - `GET /api/auth/me`: Validate JWT token identity.
-- `GET /api/categories`, `POST /api/categories`, `GET /api/categories/:id_or_slug`, `PUT /api/categories/:id`, `DELETE /api/categories/:id`: Category CRUD.
-- `GET /api/tags`, `POST /api/tags`, `GET /api/tags/:id_or_slug`, `PUT /api/tags/:id`, `DELETE /api/tags/:id`: Tag CRUD.
+- `GET /api/categories`, `POST /api/categories`, `GET /api/categories/{id_or_slug}`, `PUT /api/categories/{id}`, `DELETE /api/categories/{id}`: Category CRUD.
+- `GET /api/tags`, `POST /api/tags`, `GET /api/tags/{id_or_slug}`, `PUT /api/tags/{id}`, `DELETE /api/tags/{id}`: Tag CRUD.
 - `GET /api/posts`: Query published posts (`?category_slug=`, `?tag_slug=`, `?search=`, `?limit=`, `?offset=`).
-- `POST /api/posts`, `GET /api/posts/:id_or_slug`, `PUT /api/posts/:id`, `DELETE /api/posts/:id`: Post CRUD (admin JWT required for mutations).
+- `POST /api/posts`, `GET /api/posts/{id_or_slug}`, `PUT /api/posts/{id}`, `DELETE /api/posts/{id}`: Post CRUD (admin JWT required for mutations).
+
+### Configuration (`AppConfig::from_env()`)
+
+- `DATABASE_URL` (default: `sqlite:data/oxide_cms.db`)
+- `HOST` (default: `127.0.0.1`), `PORT` (default: `3000`)
+- `ADMIN_USERNAME` (default: `admin`), `ADMIN_PASSWORD` (default: `admin_secret_pass`)
+- `JWT_SECRET` (default: `default_dev_secret_change_in_prod`)
+
+## Advanced Use Case: Server-Side Rendered Blog with Embedded Template Engine (Tera)
+
+While `oxide-cms` is headless by design, you can build a complete, single-binary server-side rendered (SSR) blog by embedding **Tera** directly inside your Axum application alongside `oxide-cms`. Web handlers read posts, categories, and tags straight from the SQLite pool in-process—with zero HTTP overhead—while `/api/*` continues serving the full JWT-protected CMS REST API.
+
+### Recommended Project Layout
+
+```text
+my-blog/
+├── Cargo.toml
+├── .env
+├── src/
+│   ├── main.rs            # Startup: env, tracing, DB init, Tera, Axum server
+│   └── lib.rs             # Composite AppState, router, SSR handlers, custom tables
+├── templates/
+│   ├── base.html          # Shared HTML shell ({% block title %}, {% block content %})
+│   ├── index.html         # Home / category / tag listing page
+│   ├── article.html       # Single post page rendering {{ content_html | safe }}
+│   └── 404.html           # Custom not-found page
+├── static/                # CSS, JS, and images served via ServeDir
+└── data/                  # SQLite database directory (sqlite:data/oxide_cms.db)
+```
+
+### Dependencies (`Cargo.toml`)
+
+```toml
+[dependencies]
+oxide-cms = "0.0.1"
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["cors", "trace", "fs"] }
+tera = "1"
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "chrono"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dotenvy = "0.15"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+```
+
+### Composite State, Shared Database & Router Wiring (`src/lib.rs`)
+
+Wrap `oxide_cms::AppState` and `Arc<Tera>` in your own `AppState`. Convert `oxide_cms::api_router()` with `.with_state(state.oxide.clone())` before nesting under `/api`, and optionally merge custom API endpoints that share the same SQLite pool.
+
+```rust
+use std::sync::Arc;
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    response::{Html, IntoResponse, Response},
+    routing::get,
+    Router,
+};
+use tera::{Context, Tera};
+use tower_http::{
+    cors::{Any, CorsLayer},
+    services::ServeDir,
+    trace::TraceLayer,
+};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub oxide: oxide_cms::AppState,
+    pub tera: Arc<Tera>,
+}
+
+/// Optional: extend the shared Oxide SQLite database with blog-specific tables
+/// (e.g., newsletter subscribers or post metadata referencing posts(id)).
+pub async fn init_blog_tables(pool: &sqlx::SqlitePool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS subscribers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            email TEXT NOT NULL UNIQUE,
+            status TEXT NOT NULL DEFAULT 'active',
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub fn init_tera() -> Result<Tera, tera::Error> {
+    let mut tera = Tera::new("templates/**/*.html")?;
+    tera.autoescape_on(vec![".html", ".htm"]);
+    Ok(tera)
+}
+
+/// Renders a Tera template. In debug builds, reloads templates on each request for instant hot-reload.
+fn render(state: &AppState, template: &str, ctx: &Context) -> Result<Html<String>, StatusCode> {
+    #[cfg(debug_assertions)]
+    if let Ok(fresh) = init_tera() {
+        return fresh
+            .render(template, ctx)
+            .map(Html)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    state
+        .tera
+        .render(template, ctx)
+        .map(Html)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+fn render_404(state: &AppState, message: &str) -> Response {
+    let mut ctx = Context::new();
+    ctx.insert("message", message);
+    let html = state
+        .tera
+        .render("404.html", &ctx)
+        .unwrap_or_else(|_| format!("<h1>404 Not Found</h1><p>{message}</p>"));
+    (StatusCode::NOT_FOUND, Html(html)).into_response()
+}
+
+pub fn build_app(state: AppState) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+
+    // Mount Oxide CMS REST API with its own state; merge any custom /api routes here
+    let api_router = oxide_cms::api_router().with_state(state.oxide.clone());
+
+    Router::new()
+        .nest_service("/static", ServeDir::new("static"))
+        .nest("/api", api_router)
+        // Server-side rendered blog routes (Axum 0.8 `{param}` syntax)
+        .route("/", get(home_handler))
+        .route("/article/{slug}", get(article_handler))
+        .route("/category/{slug}", get(category_handler))
+        .route("/tag/{slug}", get(tag_handler))
+        .layer(cors)
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+```
+
+### SSR Handlers
+
+All Oxide models (`Post`, `PostDetail`, `Category`, `Tag`) implement `serde::Serialize` and can be inserted directly into `tera::Context` (or mapped into custom view models when formatting dates or extracting cover images).
+
+```rust
+pub async fn home_handler(State(state): State<AppState>) -> Result<Response, StatusCode> {
+    let pool = &state.oxide.pool;
+    let posts = oxide_cms::list_articles(pool, Some(20), Some(0))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let categories = oxide_cms::list_categories(pool)
+        .await
+        .unwrap_or_default();
+
+    // Optional: pick a featured hero post by tag, falling back to the latest post
+    let featured = oxide_cms::list_articles_by_tag(pool, "featured", Some(1), Some(0))
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .next()
+        .or_else(|| posts.first().cloned());
+
+    let mut ctx = Context::new();
+    ctx.insert("featured", &featured);
+    ctx.insert("posts", &posts);
+    ctx.insert("categories", &categories);
+    ctx.insert("active_category", &None::<oxide_cms::Category>);
+    ctx.insert("active_tag", &None::<oxide_cms::Tag>);
+    Ok(render(&state, "index.html", &ctx)?.into_response())
+}
+
+pub async fn article_handler(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+) -> Result<Response, StatusCode> {
+    let pool = &state.oxide.pool;
+    let post = match oxide_cms::get_article_by_slug(pool, &slug).await {
+        Ok(Some(p)) => p,
+        Ok(None) => return Ok(render_404(&state, &format!("Article '{slug}' not found"))),
+        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+    };
+
+    let content_html = oxide_cms::markdown_to_html(&post.content);
+
+    let related_posts: Vec<_> = if let Some(ref cat) = post.category {
+        oxide_cms::list_articles_by_category(pool, &cat.slug, Some(5), Some(0))
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| p.slug != post.slug)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let categories = oxide_cms::list_categories(pool).await.unwrap_or_default();
+
+    let mut ctx = Context::new();
+    ctx.insert("post", &post);
+    ctx.insert("content_html", &content_html);
+    ctx.insert("related_posts", &related_posts);
+    ctx.insert("categories", &categories);
+    Ok(render(&state, "article.html", &ctx)?.into_response())
+}
+
+pub async fn category_handler(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+) -> Result<Response, StatusCode> {
+    let pool = &state.oxide.pool;
+    let category = match oxide_cms::get_category_by_slug(pool, &slug).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return Ok(render_404(&state, &format!("Category '{slug}' not found"))),
+        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    let posts = oxide_cms::list_articles_by_category(pool, &slug, Some(20), Some(0))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let categories = oxide_cms::list_categories(pool).await.unwrap_or_default();
+
+    let mut ctx = Context::new();
+    ctx.insert("posts", &posts);
+    ctx.insert("categories", &categories);
+    ctx.insert("active_category", &Some(&category));
+    ctx.insert("active_tag", &None::<oxide_cms::Tag>);
+    Ok(render(&state, "index.html", &ctx)?.into_response())
+}
+
+pub async fn tag_handler(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+) -> Result<Response, StatusCode> {
+    let pool = &state.oxide.pool;
+    let tag = match oxide_cms::get_tag_by_slug(pool, &slug).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return Ok(render_404(&state, &format!("Tag '{slug}' not found"))),
+        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    let posts = oxide_cms::list_articles_by_tag(pool, &slug, Some(20), Some(0))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let categories = oxide_cms::list_categories(pool).await.unwrap_or_default();
+
+    let mut ctx = Context::new();
+    ctx.insert("posts", &posts);
+    ctx.insert("categories", &categories);
+    ctx.insert("active_category", &None::<oxide_cms::Category>);
+    ctx.insert("active_tag", &Some(&tag));
+    Ok(render(&state, "index.html", &ctx)?.into_response())
+}
+```
+
+### Bootstrap (`src/main.rs`)
+
+```rust
+use std::{net::SocketAddr, sync::Arc};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    dotenvy::dotenv().ok();
+    tracing_subscriber::fmt::init();
+
+    let config = oxide_cms::AppConfig::from_env();
+    let pool = oxide_cms::init_db(&config.database_url).await?;
+    my_blog::init_blog_tables(&pool).await?;
+
+    let state = my_blog::AppState {
+        oxide: oxide_cms::AppState { pool, config: config.clone() },
+        tera: Arc::new(my_blog::init_tera()?),
+    };
+
+    let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, my_blog::build_app(state)).await?;
+    Ok(())
+}
+```
+
+### Minimal Tera Templates
+
+`templates/base.html`:
+
+```html
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>{% block title %}My Blog{% endblock %}</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header>
+    <a href="/">Home</a>
+    {% for cat in categories | default(value=[]) %}
+      <a href="/category/{{ cat.slug }}">{{ cat.name }}</a>
+    {% endfor %}
+  </header>
+  {% block content %}{% endblock %}
+</body>
+</html>
+```
+
+`templates/article.html`:
+
+```html
+{% extends "base.html" %}
+{% block title %}{{ post.title }} — My Blog{% endblock %}
+{% block content %}
+<article>
+  <h1>{{ post.title }}</h1>
+  {% if post.category %}
+    <a href="/category/{{ post.category.slug }}">{{ post.category.name }}</a>
+  {% endif %}
+  {% for tag in post.tags %}
+    <a href="/tag/{{ tag.slug }}">#{{ tag.name }}</a>
+  {% endfor %}
+  <div class="prose">{{ content_html | safe }}</div>
+</article>
+{% endblock %}
+```
+
+## Agent Instructions: Building This Setup for a User's Project
+
+When asked to scaffold or integrate an `oxide-cms` blog setup for a specific project:
+
+1. **Adapt to the project**: Gather (or infer from the workspace) the project name, domain/base URL, desired categories/tags, visual design, and any extra routes (e.g., `/about`, newsletter subscription, custom metadata tables).
+2. **Initialize crate & dependencies**: Add `oxide-cms`, `axum = "0.8"`, `tokio`, `tower-http` (`cors`, `trace`, `fs`), `tera = "1"`, `sqlx` (`runtime-tokio`, `sqlite`, `chrono`), `serde`, `dotenvy`, and `tracing`.
+3. **Wire `src/lib.rs` and `src/main.rs`**:
+   - Initialize SQLite with `oxide_cms::init_db(&config.database_url)` and run any custom project migrations on the same pool.
+   - Define a composite `AppState { oxide: oxide_cms::AppState, tera: Arc<Tera> }` and mount `oxide_cms::api_router().with_state(state.oxide.clone())` under `/api`.
+   - Serve static assets from `static/` via `ServeDir` and implement SSR routes (`/`, `/article/{slug}`, `/category/{slug}`, `/tag/{slug}`) using Axum 0.8 `{param}` path syntax and Tera debug hot-reload.
+4. **Create templates & assets**: Build `templates/base.html`, `templates/index.html`, `templates/article.html`, `templates/404.html`, and `static/styles.css`. Keep Tera autoescaping enabled and only apply `| safe` to HTML returned by `oxide_cms::markdown_to_html`.
+5. **Configure & seed**: Create `.env.example` (`DATABASE_URL`, `HOST`, `PORT`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `JWT_SECRET`) and optionally seed sample categories, tags, and published posts via the REST API (`POST /api/auth/login` -> `POST /api/categories`, `/api/tags`, `/api/posts`) or a SQL seed script.
+6. **Verify**: Run `cargo check` and `cargo test` (including an in-memory `sqlite::memory:` integration test exercising `/api/health`, `/`, and `/article/{slug}`) to confirm everything compiles and renders cleanly.
