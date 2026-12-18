@@ -1,0 +1,60 @@
+name: Update gh_pages
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "docs/**"
+      - ".github/workflows/update-gh-pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+
+concurrency:
+  group: "update-gh-pages"
+  cancel-in-progress: false
+
+jobs:
+  update-gh-pages:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync docs/ to gh_pages
+        id: sync
+        run: |
+          set -euo pipefail
+
+          SOURCE_SHA="$(git rev-parse HEAD)"
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+
+          git fetch origin +refs/heads/gh_pages:refs/remotes/origin/gh_pages
+          git checkout -B gh_pages origin/gh_pages
+
+          rm -rf docs
+          git checkout "$SOURCE_SHA" -- docs
+          git add -A docs
+
+          if git diff --cached --quiet; then
+            echo "No changes in docs/ to sync."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "docs: sync gh_pages from main (${SHORT_SHA})"
+            git push origin gh_pages
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Trigger GitHub Pages build
+        if: steps.sync.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api -X POST "repos/${{ github.repository }}/pages/builds"
